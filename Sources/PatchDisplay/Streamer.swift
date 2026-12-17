@@ -3,6 +3,7 @@ import CoreMedia
 import ScreenCaptureKit
 
 /// Black window covering the whole target screen, with the stream drawn into the configured region.
+/// It is created hidden and only shown once the first frame has arrived.
 final class OverlayWindow {
     let window: NSWindow
     let streamLayer = CALayer()
@@ -21,6 +22,7 @@ final class OverlayWindow {
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.isReleasedWhenClosed = false
+        window.sharingType = .none
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
 
         let view = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
@@ -30,9 +32,7 @@ final class OverlayWindow {
         streamLayer.backgroundColor = NSColor.black.cgColor
         view.layer?.addSublayer(streamLayer)
         window.contentView = view
-
         reposition()
-        window.orderFrontRegardless()
     }
 
     static func screen(for id: CGDirectDisplayID) -> NSScreen? {
@@ -41,10 +41,12 @@ final class OverlayWindow {
         }
     }
 
+    func show() { reposition(); window.orderFrontRegardless() }
+
     /// Called again whenever the display arrangement changes.
     func reposition() {
         guard let screen = OverlayWindow.screen(for: targetID) else { return }
-        window.setFrame(screen.frame, display: true)
+        window.setFrame(screen.frame, display: window.isVisible)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         streamLayer.contentsScale = screen.backingScaleFactor
@@ -64,8 +66,10 @@ final class OverlayWindow {
 final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private let layer: CALayer
-    private var frames = 0
-    var onStop: (() -> Void)?
+    private var stopped = false
+    private(set) var frames = 0
+    var onFirstFrame: (() -> Void)?
+    var onStop: ((String) -> Void)?
 
     init(layer: CALayer) { self.layer = layer }
 
@@ -74,9 +78,10 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
         for _ in 0..<20 {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             found = content.displays.first { $0.displayID == displayID }
-            if found != nil { break }
+            if found != nil || stopped { break }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
+        guard !stopped else { return }
         guard let display = found else {
             throw NSError(domain: "PatchDisplay", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Sanal ekran ScreenCaptureKit'te görünmedi"])
@@ -85,7 +90,8 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
         let c = SCStreamConfiguration()
         c.width = pixelWidth
         c.height = pixelHeight
-        c.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps.rounded())))
+        // Asking for exactly 1/fps makes ScreenCaptureKit drop frames; ask a bit faster.
+        c.minimumFrameInterval = CMTime(value: 4, timescale: CMTimeScale(max(1, (fps * 5).rounded())))
         c.pixelFormat = kCVPixelFormatType_32BGRA
         c.showsCursor = true
         c.queueDepth = 3
@@ -93,16 +99,20 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
         let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: c, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
         try await s.startCapture()
+        if stopped { try? await s.stopCapture(); return }
         stream = s
     }
 
     func stop() {
+        stopped = true
+        onFirstFrame = nil
+        onStop = nil
         stream?.stopCapture { _ in }
         stream = nil
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen,
+        guard type == .screen, !stopped,
               let infos = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
               let raw = infos.first?[.status] as? Int,
@@ -115,18 +125,22 @@ final class Streamer: NSObject, SCStreamOutput, SCStreamDelegate {
         layer.contents = surface
         CATransaction.commit()
         frames += 1
-        if frames == 1 { NSLog("PatchDisplay: ilk kare geldi (\(IOSurfaceGetWidth(surface))x\(IOSurfaceGetHeight(surface)))") }
+        if frames == 1 { onFirstFrame?() }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        NSLog("PatchDisplay: stream durdu: \(error.localizedDescription)")
-        DispatchQueue.main.async { self.onStop?() }
+        let reason = (error as NSError).localizedDescription
+        DispatchQueue.main.async {
+            guard !self.stopped else { return }
+            self.onStop?(reason)
+        }
     }
 }
 
-/// Keeps the cursor out of the target screen: if it gets there, it is put back on the virtual screen.
+/// Keeps the cursor off the target screen. Polls the cursor position instead of using global event
+/// monitors, so it needs no Accessibility or Input Monitoring permission.
 final class CursorLock {
-    private var monitors: [Any] = []
+    private var timer: Timer?
     private var virtualID: CGDirectDisplayID = 0
     private var targetID: CGDirectDisplayID = 0
 
@@ -134,25 +148,21 @@ final class CursorLock {
         stop()
         virtualID = v
         targetID = t
-        let mask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        if let m = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] _ in self?.check() }) {
-            monitors.append(m)
-        }
-        if let m = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] e in self?.check(); return e }) {
-            monitors.append(m)
-        }
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in self?.check() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
         check()
     }
 
     func stop() {
-        monitors.forEach(NSEvent.removeMonitor)
-        monitors.removeAll()
+        timer?.invalidate()
+        timer = nil
     }
 
     private func check() {
-        guard let p = CGEvent(source: nil)?.location else { return }
-        guard CGDisplayBounds(targetID).contains(p) else { return }
+        guard let p = CGEvent(source: nil)?.location, CGDisplayBounds(targetID).contains(p) else { return }
         let b = CGDisplayBounds(virtualID)
+        guard !b.isEmpty else { return }
         let clamped = CGPoint(x: min(max(p.x, b.minX), b.maxX - 1), y: min(max(p.y, b.minY), b.maxY - 1))
         CGWarpMouseCursorPosition(clamped)
         CGAssociateMouseAndMouseCursorPosition(1)

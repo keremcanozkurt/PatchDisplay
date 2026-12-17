@@ -105,7 +105,7 @@ final class RegionView: NSView {
         NSColor.systemBlue.withAlphaComponent(0.35).setFill()
         region.fill(using: .sourceOver)
 
-        // Grid lines so dead pixels and broken stripes inside the box stand out.
+        // Grid lines make the edges of the usable area easier to judge.
         NSColor.white.withAlphaComponent(0.25).setStroke()
         let grid = NSBezierPath()
         var x = region.minX + 50
@@ -126,7 +126,7 @@ final class RegionView: NSView {
             NSBezierPath(ovalIn: CGRect(x: c.x - 8, y: c.y - 8, width: 16, height: 16)).fill()
         }
 
-        let title = "Görüntünün çıkacağı sağlam alanı seç"
+        let title = "Görüntünün çıkacağı alanı seç"
         let info = "\(Int(region.width)) × \(Int(region.height)) pt   ·   x \(Int(region.minX)), y \(Int(region.minY))"
         let help = "Sürükle: taşı  ·  Kenar/köşe: boyutlandır  ·  Oklar: 1 pt kaydır  ·  Shift+Ok: boyut  ·  Enter: kaydet  ·  Esc: iptal"
         drawCentered(title, size: 22, weight: .semibold, y: region.midY - 70)
